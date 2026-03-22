@@ -287,6 +287,105 @@ def list_strings(offset: int = 0, limit: int = 2000, filter: str = None) -> list
         params["filter"] = filter
     return safe_get("strings", params)
 
+@mcp.tool()
+def list_structs(offset: int = 0, limit: int = 100) -> list:
+    """
+    List all struct/structure data types in the program with pagination.
+
+    Args:
+        offset: Pagination offset (default: 0)
+        limit: Maximum number of structs to return (default: 100)
+
+    Returns:
+        List of struct names with their sizes and field counts
+    """
+    return safe_get("list_structs", {"offset": offset, "limit": limit})
+
+@mcp.tool()
+def get_struct_fields(name: str) -> str:
+    """
+    Get the fields/members of a specific struct data type.
+
+    Args:
+        name: The name of the struct
+
+    Returns:
+        Detailed field information including offset, size, type, and name
+    """
+    return "\n".join(safe_get("get_struct_fields", {"name": name}))
+
+@mcp.tool()
+def create_struct(name: str, size: int = 0) -> str:
+    """
+    Create a new struct data type in the program.
+
+    Args:
+        name: Name of the struct to create
+        size: Initial size in bytes (0 for growable struct)
+
+    Returns:
+        Confirmation message with struct details
+    """
+    return safe_post("create_struct", {"name": name, "size": str(size)})
+
+@mcp.tool()
+def add_struct_field(struct_name: str, field_name: str, field_type: str, field_size: int = 0, offset: int = -1) -> str:
+    """
+    Add a field to an existing struct data type.
+
+    Args:
+        struct_name: Name of the struct to modify
+        field_name: Name of the new field
+        field_type: Data type of the field (e.g., 'int', 'char', 'short', 'void *')
+        field_size: Size of the field in bytes (0 to use type default)
+        offset: Byte offset to place the field at (-1 to append at end)
+
+    Returns:
+        Confirmation message
+    """
+    return safe_post("add_struct_field", {
+        "struct_name": struct_name,
+        "field_name": field_name,
+        "field_type": field_type,
+        "field_size": str(field_size),
+        "offset": str(offset)
+    })
+
+@mcp.tool()
+def delete_struct_field(struct_name: str, field_offset: int) -> str:
+    """
+    Delete a field from a struct at the given byte offset.
+
+    Args:
+        struct_name: Name of the struct to modify
+        field_offset: Byte offset of the field to delete
+
+    Returns:
+        Confirmation message
+    """
+    return safe_post("delete_struct_field", {
+        "struct_name": struct_name,
+        "field_offset": str(field_offset)
+    })
+
+@mcp.tool()
+def run_script(script_name: str, args: str = None) -> str:
+    """
+    Run a Ghidra script by name. Scripts are searched in all configured
+    script directories. The .java extension is added automatically if not provided.
+
+    Args:
+        script_name: Name of the script to run (e.g., 'FindCryptoConstants.java')
+        args: Optional space-separated arguments to pass to the script
+
+    Returns:
+        Script execution result and any output
+    """
+    data = {"script_name": script_name}
+    if args:
+        data["args"] = args
+    return safe_post("run_script", data)
+
 def main():
     parser = argparse.ArgumentParser(description="MCP server for Ghidra")
     parser.add_argument("--ghidra-server", type=str, default=DEFAULT_GHIDRA_SERVER,

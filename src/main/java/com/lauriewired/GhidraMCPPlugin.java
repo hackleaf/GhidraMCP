@@ -40,10 +40,20 @@ import ghidra.program.model.data.DataType;
 import ghidra.program.model.data.DataTypeManager;
 import ghidra.program.model.data.PointerDataType;
 import ghidra.program.model.data.Undefined1DataType;
+import ghidra.program.model.data.Structure;
+import ghidra.program.model.data.StructureDataType;
+import ghidra.program.model.data.DataTypeComponent;
+import ghidra.program.model.data.CategoryPath;
 import ghidra.program.model.listing.Variable;
 import ghidra.app.decompiler.component.DecompilerUtils;
 import ghidra.app.decompiler.ClangToken;
+import ghidra.app.script.GhidraScript;
+import ghidra.app.script.GhidraScriptProvider;
+import ghidra.app.script.GhidraScriptUtil;
+import ghidra.app.script.GhidraState;
 import ghidra.framework.options.Options;
+
+import generic.jar.ResourceFile;
 
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
@@ -51,12 +61,15 @@ import com.sun.net.httpserver.HttpServer;
 import javax.swing.SwingUtilities;
 import java.io.IOException;
 import java.io.OutputStream;
+import java.io.PrintWriter;
+import java.io.StringWriter;
 import java.lang.reflect.InvocationTargetException;
 import java.net.InetSocketAddress;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 @PluginInfo(
     status = PluginStatus.RELEASED,
@@ -339,6 +352,52 @@ public class GhidraMCPPlugin extends Plugin {
             int limit = parseIntOrDefault(qparams.get("limit"), 100);
             String filter = qparams.get("filter");
             sendResponse(exchange, listDefinedStrings(offset, limit, filter));
+        });
+
+        // Struct endpoints
+        server.createContext("/list_structs", exchange -> {
+            Map<String, String> qparams = parseQueryParams(exchange);
+            int offset = parseIntOrDefault(qparams.get("offset"), 0);
+            int limit = parseIntOrDefault(qparams.get("limit"), 100);
+            sendResponse(exchange, listStructs(offset, limit));
+        });
+
+        server.createContext("/get_struct_fields", exchange -> {
+            Map<String, String> qparams = parseQueryParams(exchange);
+            String structName = qparams.get("name");
+            sendResponse(exchange, getStructFields(structName));
+        });
+
+        server.createContext("/create_struct", exchange -> {
+            Map<String, String> params = parsePostParams(exchange);
+            String name = params.get("name");
+            int size = parseIntOrDefault(params.get("size"), 0);
+            sendResponse(exchange, createStruct(name, size));
+        });
+
+        server.createContext("/add_struct_field", exchange -> {
+            Map<String, String> params = parsePostParams(exchange);
+            String structName = params.get("struct_name");
+            String fieldName = params.get("field_name");
+            String fieldType = params.get("field_type");
+            int fieldSize = parseIntOrDefault(params.get("field_size"), 0);
+            int offset2 = parseIntOrDefault(params.get("offset"), -1);
+            sendResponse(exchange, addStructField(structName, fieldName, fieldType, fieldSize, offset2));
+        });
+
+        server.createContext("/delete_struct_field", exchange -> {
+            Map<String, String> params = parsePostParams(exchange);
+            String structName = params.get("struct_name");
+            int fieldOffset = parseIntOrDefault(params.get("field_offset"), -1);
+            sendResponse(exchange, deleteStructField(structName, fieldOffset));
+        });
+
+        // Script endpoint
+        server.createContext("/run_script", exchange -> {
+            Map<String, String> params = parsePostParams(exchange);
+            String scriptName = params.get("script_name");
+            String scriptArgs = params.get("args");
+            sendResponse(exchange, runGhidraScript(scriptName, scriptArgs));
         });
 
         server.setExecutor(null);
@@ -1524,6 +1583,351 @@ public class GhidraMCPPlugin extends Plugin {
                 return dt;
             }
         }
+        return null;
+    }
+
+    // ----------------------------------------------------------------------------------
+    // Struct operations
+    // ----------------------------------------------------------------------------------
+
+    /**
+     * List all struct/structure data types in the program
+     */
+    private String listStructs(int offset, int limit) {
+        Program program = getCurrentProgram();
+        if (program == null) return "No program loaded";
+
+        DataTypeManager dtm = program.getDataTypeManager();
+        List<String> structs = new ArrayList<>();
+
+        Iterator<DataType> allTypes = dtm.getAllDataTypes();
+        while (allTypes.hasNext()) {
+            DataType dt = allTypes.next();
+            if (dt instanceof Structure) {
+                Structure struct = (Structure) dt;
+                structs.add(String.format("%s (size: %d, fields: %d) [%s]",
+                    struct.getName(),
+                    struct.getLength(),
+                    struct.getNumDefinedComponents(),
+                    struct.getCategoryPath().getPath()));
+            }
+        }
+
+        Collections.sort(structs);
+
+        if (structs.isEmpty()) {
+            return "No structs found";
+        }
+        return paginateList(structs, offset, limit);
+    }
+
+    /**
+     * Get the fields of a specific struct
+     */
+    private String getStructFields(String structName) {
+        Program program = getCurrentProgram();
+        if (program == null) return "No program loaded";
+        if (structName == null || structName.isEmpty()) return "Struct name is required";
+
+        DataTypeManager dtm = program.getDataTypeManager();
+        Structure struct = findStructByName(dtm, structName);
+        if (struct == null) return "Struct not found: " + structName;
+
+        StringBuilder result = new StringBuilder();
+        result.append(String.format("Struct: %s (size: %d)\n", struct.getName(), struct.getLength()));
+        result.append(String.format("Category: %s\n", struct.getCategoryPath().getPath()));
+        result.append("Fields:\n");
+
+        DataTypeComponent[] components = struct.getDefinedComponents();
+        for (DataTypeComponent comp : components) {
+            result.append(String.format("  offset=%d  size=%d  type=%s  name=%s",
+                comp.getOffset(),
+                comp.getLength(),
+                comp.getDataType().getName(),
+                comp.getFieldName() != null ? comp.getFieldName() : "(unnamed)"));
+            if (comp.getComment() != null) {
+                result.append("  // ").append(comp.getComment());
+            }
+            result.append("\n");
+        }
+
+        return result.toString();
+    }
+
+    /**
+     * Create a new struct data type
+     */
+    private String createStruct(String name, int size) {
+        Program program = getCurrentProgram();
+        if (program == null) return "No program loaded";
+        if (name == null || name.isEmpty()) return "Struct name is required";
+
+        DataTypeManager dtm = program.getDataTypeManager();
+
+        // Check if struct already exists
+        Structure existing = findStructByName(dtm, name);
+        if (existing != null) {
+            return "Struct already exists: " + name;
+        }
+
+        AtomicBoolean success = new AtomicBoolean(false);
+        AtomicReference<String> resultMsg = new AtomicReference<>("");
+
+        try {
+            SwingUtilities.invokeAndWait(() -> {
+                int tx = program.startTransaction("Create struct " + name);
+                try {
+                    StructureDataType newStruct = new StructureDataType(
+                        new CategoryPath("/"), name, size);
+                    DataType addedType = dtm.addDataType(newStruct, null);
+                    success.set(true);
+                    resultMsg.set("Struct created: " + addedType.getPathName() + " (size: " + addedType.getLength() + ")");
+                } catch (Exception e) {
+                    Msg.error(this, "Error creating struct", e);
+                    resultMsg.set("Failed to create struct: " + e.getMessage());
+                } finally {
+                    program.endTransaction(tx, success.get());
+                }
+            });
+        } catch (InterruptedException | InvocationTargetException e) {
+            return "Failed to create struct on Swing thread: " + e.getMessage();
+        }
+
+        return resultMsg.get();
+    }
+
+    /**
+     * Add a field to an existing struct
+     */
+    private String addStructField(String structName, String fieldName, String fieldType, int fieldSize, int offset) {
+        Program program = getCurrentProgram();
+        if (program == null) return "No program loaded";
+        if (structName == null || structName.isEmpty()) return "Struct name is required";
+        if (fieldType == null || fieldType.isEmpty()) return "Field type is required";
+
+        DataTypeManager dtm = program.getDataTypeManager();
+        Structure struct = findStructByName(dtm, structName);
+        if (struct == null) return "Struct not found: " + structName;
+
+        // Resolve the field data type
+        DataType dataType = resolveDataType(dtm, fieldType);
+        if (dataType == null) {
+            return "Could not resolve field type: " + fieldType;
+        }
+
+        AtomicBoolean success = new AtomicBoolean(false);
+        AtomicReference<String> resultMsg = new AtomicReference<>("");
+
+        try {
+            SwingUtilities.invokeAndWait(() -> {
+                int tx = program.startTransaction("Add field to struct " + structName);
+                try {
+                    if (offset >= 0) {
+                        // Insert at specific offset
+                        struct.replaceAtOffset(offset, dataType,
+                            fieldSize > 0 ? fieldSize : dataType.getLength(),
+                            fieldName, null);
+                    } else {
+                        // Append to end
+                        struct.add(dataType,
+                            fieldSize > 0 ? fieldSize : dataType.getLength(),
+                            fieldName, null);
+                    }
+                    success.set(true);
+                    resultMsg.set("Field added to struct " + structName + ": " +
+                        (fieldName != null ? fieldName : "(unnamed)") + " (" + dataType.getName() + ")");
+                } catch (Exception e) {
+                    Msg.error(this, "Error adding struct field", e);
+                    resultMsg.set("Failed to add field: " + e.getMessage());
+                } finally {
+                    program.endTransaction(tx, success.get());
+                }
+            });
+        } catch (InterruptedException | InvocationTargetException e) {
+            return "Failed to add struct field on Swing thread: " + e.getMessage();
+        }
+
+        return resultMsg.get();
+    }
+
+    /**
+     * Delete a field from a struct by offset
+     */
+    private String deleteStructField(String structName, int fieldOffset) {
+        Program program = getCurrentProgram();
+        if (program == null) return "No program loaded";
+        if (structName == null || structName.isEmpty()) return "Struct name is required";
+        if (fieldOffset < 0) return "Field offset is required";
+
+        DataTypeManager dtm = program.getDataTypeManager();
+        Structure struct = findStructByName(dtm, structName);
+        if (struct == null) return "Struct not found: " + structName;
+
+        AtomicBoolean success = new AtomicBoolean(false);
+        AtomicReference<String> resultMsg = new AtomicReference<>("");
+
+        try {
+            SwingUtilities.invokeAndWait(() -> {
+                int tx = program.startTransaction("Delete field from struct " + structName);
+                try {
+                    DataTypeComponent comp = struct.getComponentAt(fieldOffset);
+                    if (comp == null) {
+                        resultMsg.set("No field found at offset " + fieldOffset);
+                        return;
+                    }
+                    struct.clearAtOffset(fieldOffset);
+                    success.set(true);
+                    resultMsg.set("Field deleted at offset " + fieldOffset + " from struct " + structName);
+                } catch (Exception e) {
+                    Msg.error(this, "Error deleting struct field", e);
+                    resultMsg.set("Failed to delete field: " + e.getMessage());
+                } finally {
+                    program.endTransaction(tx, success.get());
+                }
+            });
+        } catch (InterruptedException | InvocationTargetException e) {
+            return "Failed to delete struct field on Swing thread: " + e.getMessage();
+        }
+
+        return resultMsg.get();
+    }
+
+    /**
+     * Find a struct by name in the data type manager
+     */
+    private Structure findStructByName(DataTypeManager dtm, String name) {
+        Iterator<DataType> allTypes = dtm.getAllDataTypes();
+        while (allTypes.hasNext()) {
+            DataType dt = allTypes.next();
+            if (dt instanceof Structure && dt.getName().equals(name)) {
+                return (Structure) dt;
+            }
+        }
+        // Case-insensitive fallback
+        allTypes = dtm.getAllDataTypes();
+        while (allTypes.hasNext()) {
+            DataType dt = allTypes.next();
+            if (dt instanceof Structure && dt.getName().equalsIgnoreCase(name)) {
+                return (Structure) dt;
+            }
+        }
+        return null;
+    }
+
+    // ----------------------------------------------------------------------------------
+    // Script execution
+    // ----------------------------------------------------------------------------------
+
+    /**
+     * Run a Ghidra script by name
+     */
+    private String runGhidraScript(String scriptName, String scriptArgs) {
+        if (scriptName == null || scriptName.isEmpty()) return "Script name is required";
+
+        Program program = getCurrentProgram();
+
+        AtomicReference<String> resultMsg = new AtomicReference<>("");
+
+        try {
+            SwingUtilities.invokeAndWait(() -> {
+                try {
+                    // Find the script file
+                    ResourceFile scriptFile = findScriptByName(scriptName);
+                    if (scriptFile == null) {
+                        resultMsg.set("Script not found: " + scriptName +
+                            "\nAvailable script directories: " + GhidraScriptUtil.getScriptSourceDirectories());
+                        return;
+                    }
+
+                    // Get the appropriate provider for this script type
+                    GhidraScriptProvider provider = GhidraScriptUtil.getProvider(scriptFile);
+                    if (provider == null) {
+                        resultMsg.set("No script provider found for: " + scriptName);
+                        return;
+                    }
+
+                    // Create output writer to capture script output
+                    StringWriter outputWriter = new StringWriter();
+                    PrintWriter printWriter = new PrintWriter(outputWriter);
+
+                    // Create script instance
+                    GhidraScript script = provider.getScriptInstance(scriptFile, printWriter);
+                    if (script == null) {
+                        resultMsg.set("Failed to create script instance for: " + scriptName);
+                        return;
+                    }
+
+                    // Set up script arguments
+                    String[] args = (scriptArgs != null && !scriptArgs.isEmpty())
+                        ? scriptArgs.split("\\s+") : new String[0];
+                    script.setScriptArgs(args);
+
+                    // Create the Ghidra state
+                    Address currentAddress = null;
+                    if (program != null) {
+                        currentAddress = program.getMinAddress();
+                    }
+                    GhidraState state = new GhidraState(tool, tool.getProject(), program,
+                        new ProgramLocation(program, currentAddress), null, null);
+
+                    // Execute the script
+                    int tx = -1;
+                    if (program != null) {
+                        tx = program.startTransaction("Run script: " + scriptName);
+                    }
+                    try {
+                        script.execute(state, new ConsoleTaskMonitor(), printWriter);
+                        printWriter.flush();
+                        String output = outputWriter.toString();
+                        resultMsg.set("Script executed successfully: " + scriptName +
+                            (output.isEmpty() ? "" : "\n\nOutput:\n" + output));
+                    } catch (Exception e) {
+                        printWriter.flush();
+                        String output = outputWriter.toString();
+                        resultMsg.set("Script execution error: " + e.getMessage() +
+                            (output.isEmpty() ? "" : "\n\nPartial output:\n" + output));
+                    } finally {
+                        if (tx != -1 && program != null) {
+                            program.endTransaction(tx, true);
+                        }
+                    }
+                } catch (Exception e) {
+                    Msg.error(this, "Error running script", e);
+                    resultMsg.set("Failed to run script: " + e.getMessage());
+                }
+            });
+        } catch (InterruptedException | InvocationTargetException e) {
+            return "Failed to run script on Swing thread: " + e.getMessage();
+        }
+
+        return resultMsg.get();
+    }
+
+    /**
+     * Find a script file by name, searching all script directories
+     */
+    private ResourceFile findScriptByName(String scriptName) {
+        // Add .java extension if not present
+        String nameWithExt = scriptName;
+        if (!scriptName.contains(".")) {
+            nameWithExt = scriptName + ".java";
+        }
+
+        for (ResourceFile dir : GhidraScriptUtil.getScriptSourceDirectories()) {
+            ResourceFile scriptFile = new ResourceFile(dir, nameWithExt);
+            if (scriptFile.exists()) {
+                return scriptFile;
+            }
+        }
+
+        // Try without modifying the name
+        for (ResourceFile dir : GhidraScriptUtil.getScriptSourceDirectories()) {
+            ResourceFile scriptFile = new ResourceFile(dir, scriptName);
+            if (scriptFile.exists()) {
+                return scriptFile;
+            }
+        }
+
         return null;
     }
 
